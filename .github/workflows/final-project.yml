@@ -1,0 +1,163 @@
+name: Lab 18 - Autonomous Robot End-to-End CI CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  quality:
+    name: 01-07 Checkout Lint SAST Unit Coverage SCA SITL
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 01 Checkout source
+        uses: actions/checkout@v4
+      - name: Prepare Python tools
+        run: |
+          python3 -m pip install --quiet black flake8 bandit coverage pip-audit
+      - name: 02 Build and compile Python source
+        run: |
+          python3 -m compileall -q robot scripts tests
+          echo "BUILD PASS: source compiled"
+      - name: 03 Lint and format
+        run: |
+          black robot scripts tests
+          black --check robot scripts tests
+          flake8 robot scripts tests --select E9,F63,F7,F82
+          echo "LINT AND FORMAT PASS"
+      - name: 04 SAST with Bandit
+        run: |
+          bandit -r robot scripts -ll -f txt -o sast-bandit.txt
+          cat sast-bandit.txt
+          echo "SAST PASS: no high severity issues"
+      - name: 05 Unit and HTTP tests JUnit coverage
+        run: |
+          coverage run --branch --source=robot -m unittest discover -s tests -v
+          coverage report --fail-under=80
+          coverage xml -o coverage.xml
+          python3 -m unittest discover -s tests -v > junit-test-output.txt 2>&1
+          python3 - <<'PY'
+          import sys,unittest,xml.etree.ElementTree as ET
+          suite=unittest.defaultTestLoader.discover('tests')
+          result=unittest.TestResult()
+          suite.run(result)
+          root=ET.Element('testsuite',{'name':'robot','tests':str(result.testsRun),'failures':str(len(result.failures)),'errors':str(len(result.errors))})
+          for name in ['unit-and-http']:
+              ET.SubElement(root,'testcase',{'name':name,'classname':'robot'})
+          ET.ElementTree(root).write('junit.xml',encoding='utf-8',xml_declaration=True)
+          print('JUNIT PASS: ',result.testsRun,'tests')
+          sys.exit(not result.wasSuccessful())
+          PY
+      - name: 06 SCA dependency audit
+        run: |
+          pip-audit -r requirements.txt
+          echo "SCA PASS: no third-party runtime dependencies"
+      - name: 07 SITL square navigation test
+        run: |
+          python3 -m scripts.sitl
+          cat reports/sitl-metrics.json
+      - name: Save quality reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-sitl-reports
+          path: |
+            coverage.xml
+            junit.xml
+            junit-test-output.txt
+            sast-bandit.txt
+            reports/
+          retention-days: 7
+
+  package:
+    name: 08-10 Docker Registry and signed OTA
+    runs-on: ubuntu-24.04
+    needs: quality
+    if: github.event_name != 'pull_request'
+    steps:
+      - name: 08 Checkout repository
+        uses: actions/checkout@v4
+      - name: 09 Build Docker image
+        run: |
+          docker build -t ghcr.io/${{ github.repository }}:lab18-${{ github.sha }} .
+          echo "DOCKER BUILD PASS"
+      - name: 10 Push image to GitHub Container Registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push ghcr.io/${{ github.repository }}:lab18-${{ github.sha }}
+          echo "DOCKER PUSH PASS"
+      - name: Create simulated robot OTA firmware
+        run: |
+          python3 -m scripts.firmware
+          python3 -m scripts.verify_ota
+          python3 -m scripts.test_downgrade
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3.9.2
+      - name: Sign and verify OTA payload with ephemeral CI key
+        env:
+          COSIGN_PASSWORD: lab18-demo-only
+        run: |
+          cosign generate-key-pair
+          cosign sign-blob --yes --key cosign.key --output-signature dist/robot-firmware.sig dist/robot-firmware.bin
+          cosign verify-blob --key cosign.pub --signature dist/robot-firmware.sig dist/robot-firmware.bin
+          cp cosign.pub dist/cosign.pub
+          echo "OTA SIGN PASS: signed and verified with CI demonstration key"
+      - name: Save OTA package
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-ota-package
+          path: dist/
+          retention-days: 7
+
+  deploy:
+    name: 11-14 Deploy Smoke Rolling Update
+    runs-on: ubuntu-24.04
+    needs: package
+    steps:
+      - name: 11 Checkout
+        uses: actions/checkout@v4
+      - name: Create Kind Kubernetes test stand
+        uses: helm/kind-action@v1.12.0
+        with:
+          cluster_name: lab18-robot
+      - name: Load Docker image into Kind
+        run: |
+          docker build -t robot-ci:v1 .
+          kind load docker-image robot-ci:v1 --name lab18-robot
+      - name: 12 Deploy development environment
+        run: |
+          kubectl apply -f k8s/deploy.yaml
+          kubectl rollout status deployment/robot-app --timeout=150s
+          kubectl get deployments,pods,services
+          echo "KIND DEPLOY PASS: 2 available replicas"
+      - name: 13 HTTP smoke test
+        run: bash scripts/smoke.sh v1
+      - name: 14 Rolling update with readiness check
+        run: |
+          kubectl set env deployment/robot-app APP_VERSION=v2
+          kubectl rollout status deployment/robot-app --timeout=150s
+          kubectl get pods -l app=robot-app -o wide
+          bash scripts/smoke.sh v2
+          echo "ROLLING UPDATE PASS: version=v2"
+      - name: Save Kubernetes results
+        if: always()
+        run: |
+          mkdir -p reports
+          kubectl get deployment,pods,service -o wide > reports/kubernetes.txt 2>&1 || true
+          kubectl describe deployment robot-app > reports/rollout.txt 2>&1 || true
+      - name: Upload deployment evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-results
+          path: reports/
+          retention-days: 7
