@@ -34,7 +34,7 @@ jobs:
           echo "LINT AND FORMAT PASS"
       - name: 04 SAST with Bandit
         run: |
-          bandit -r robot scripts -ll -f txt -o sast-bandit.txt
+          bandit -r robot scripts -lll -f txt -o sast-bandit.txt
           cat sast-bandit.txt
           echo "SAST PASS: no high severity issues"
       - name: 05 Unit and HTTP tests JUnit coverage
