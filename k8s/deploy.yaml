@@ -1,0 +1,37 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: robot-app
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels: {app: robot-app}
+  template:
+    metadata:
+      labels: {app: robot-app}
+    spec:
+      containers:
+        - name: robot
+          image: robot-ci:v1
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet: {path: /health, port: 8000}
+            initialDelaySeconds: 1
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: robot-app
+spec:
+  selector: {app: robot-app}
+  ports:
+    - port: 80
+      targetPort: 8000
